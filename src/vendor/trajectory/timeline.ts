@@ -16,10 +16,24 @@ export interface TrajectoryTimeRange {
 /** One ledger record projected into the active timeline domain. */
 export interface TrajectoryTimelineSpan extends TrajectoryTimeRange {
   index: number
+  /** Stable identity of the record; ordinal indexes shift when older pages load. */
+  key?: string
   isError: boolean
   kind: TrajectoryCellKind
   label: string
   lane: number
+}
+
+/** What an arrow press remembers while an older page is being fetched. */
+export interface TrajectoryDeferredPan {
+  /** Visible window width in the active projection. */
+  size: number
+  /** Left edge of the visible window before the page landed. */
+  fromStart: number
+  /** Left edge of the earliest span before the page landed. */
+  anchorStart: number
+  /** Stable identity of that span, when it has one. */
+  anchorKey?: string
 }
 
 /** One turn boundary in the active timeline domain. */
@@ -42,6 +56,19 @@ function laneFor(kind: TrajectoryCellKind): number {
 
 function finite(value: number | null | undefined): value is number {
   return value !== null && value !== undefined && Number.isFinite(value)
+}
+
+/** Stable identity of a cell across history paging, where cell indexes shift. */
+function cellKey(cell: TrajectoryCellProps): string | undefined {
+  if (cell.recordId !== undefined) return `record:${cell.recordId}`
+  if (cell.callId !== undefined) return `call:${cell.kind}:${cell.callId}`
+  if (cell.sourceSeq !== undefined) return `seq:${cell.kind}:${cell.sourceSeq}`
+  return undefined
+}
+
+function cellKeyField(cell: TrajectoryCellProps): { key?: string } {
+  const key = cellKey(cell)
+  return key === undefined ? {} : { key }
 }
 
 function cellRange(cell: TrajectoryCellProps): TrajectoryTimeRange | null {
@@ -87,6 +114,7 @@ export function deriveTrajectoryTimeline(
       start: spans.length + offset,
       end: spans.length + offset + 1,
       index: cell.index,
+      ...cellKeyField(cell),
       isError: cell.isError === true,
       kind: cell.kind,
       label: cell.text,
@@ -118,6 +146,7 @@ function deriveTimedTimeline(
           : [{
             ...range,
             index: cell.index,
+            ...cellKeyField(cell),
             isError: cell.isError === true,
             kind: cell.kind,
             label: cell.text,
@@ -168,6 +197,37 @@ function deriveTimedTimeline(
     spans,
     turnBoundaries,
   }
+}
+
+/**
+ * Place the deferred arrow pan after an older page lands.
+ *
+ * Sequence ordinals and compressed-time coordinates are relative: prepending a
+ * page moves every old span, so the anchor span's new position supplies the
+ * shift. A pure append (streaming) leaves the anchor in place and does not
+ * complete the pan.
+ * @param model - Timeline model after the page landed.
+ * @param pending - The window captured when the arrow was pressed.
+ * @param stepFraction - Share of the window width to move.
+ * @returns The new window, or `null` while the older page has not landed.
+ */
+export function resolveDeferredTimelinePan(
+  model: TrajectoryTimelineModel,
+  pending: TrajectoryDeferredPan,
+  stepFraction: number,
+): TrajectoryTimeRange | null {
+  if (!(pending.size > 0)) return null
+  let shift = 0
+  if (pending.anchorKey !== undefined) {
+    const anchor = model.spans.find(span => span.key === pending.anchorKey)
+    if (anchor === undefined) return null
+    shift = anchor.start - pending.anchorStart
+  }
+  if (shift === 0 && model.start >= pending.fromStart) return null
+  const fromStart = pending.fromStart + shift
+  const start = Math.max(model.start, fromStart - pending.size * stepFraction)
+  const end = Math.min(model.end, start + pending.size)
+  return end > start ? { start, end } : null
 }
 
 /**

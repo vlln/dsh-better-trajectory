@@ -10,6 +10,8 @@ import type { TrajectoryTranslate } from './locales.ts'
 import type { AssistantMetricDetail, TrajectoryCellKind, TrajectoryCellProps } from './trajectory-record.ts'
 import {
   deriveTrajectoryTimeline,
+  resolveDeferredTimelinePan,
+  type TrajectoryDeferredPan,
   type TrajectoryTimelineMode,
   type TrajectoryTimelineModel,
   type TrajectoryTimelineSpan,
@@ -510,17 +512,26 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
      a fully zoomed-out strip reports the whole loaded range as its size, and
      every page grows that range — recapturing it made the window swallow the log
      page by page, so every bar shrank under the reader. */
-  const pendingPan = useRef<{ fromStart: number; size: number } | null>(null)
+  const pendingPan = useRef<TrajectoryDeferredPan | null>(null)
   const stepEarlier = useCallback(() => {
     if (panWindow(-1)) return
     if (model === null) return
     /* The window keeps the span it has on screen right now. A fully zoomed-out
        strip has no viewport object, and its span is the whole loaded range —
        reading it from the range (not from a remembered size) is what makes the
-       press a pan instead of a rescale of everything on screen. */
-    pendingPan.current ??= {
-      fromStart: model.start,
-      size: viewport === null ? model.end - model.start : viewport.end - viewport.start,
+       press a pan instead of a rescale of everything on screen. The earliest
+       span anchors those coordinates once the page prepends older records. */
+    const anchor = model.spans.reduce<TrajectoryTimelineSpan | undefined>(
+      (earliest, span) => earliest === undefined || span.start < earliest.start ? span : earliest,
+      undefined,
+    )
+    if (anchor !== undefined) {
+      pendingPan.current ??= {
+        fromStart: model.start,
+        size: viewport === null ? model.end - model.start : viewport.end - viewport.start,
+        anchorStart: anchor.start,
+        ...(anchor.key === undefined ? {} : { anchorKey: anchor.key }),
+      }
     }
     loadEarlier?.()
   }, [loadEarlier, model, panWindow, viewport])
@@ -628,15 +639,11 @@ export const TrajectoryTimeline = memo(function TrajectoryTimeline({
   useEffect(() => {
     const pending = pendingPan.current
     if (pending === null || model === null) return
-    if (model.start >= pending.fromStart) return
+    const next = resolveDeferredTimelinePan(model, pending, EDGE_STEP_FRACTION)
+    if (next === null) return
     pendingPan.current = null
-    const { size } = pending
-    if (!(size > 0)) return
-    const start = Math.max(model.start, pending.fromStart - size * EDGE_STEP_FRACTION)
-    const end = Math.min(model.end, start + size)
-    if (!(end > start)) return
     setAnimateViewport(false)
-    setViewport({ start, end })
+    setViewport(next)
   }, [model])
   const projectedDomainStyle = useMemo(() => (model === null
     ? undefined
